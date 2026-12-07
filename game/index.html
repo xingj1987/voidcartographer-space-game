@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VOIDCARTOGRAPHER — Deep Space Survey</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#04060e; }
+  #game { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:crosshair; }
+  #status { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="VOIDCARTOGRAPHER: pilot a survey ship, scan planets, chart anomalies and return home"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* VOIDCARTOGRAPHER — Deep Space Survey (2187).
+   Chart the Kestrel Reach: discover worlds, scan them for sellable survey
+   data, probe for cargo samples, trade at stations, chart five anomalies,
+   and bring the ship home to Helios before the survey window closes.
+   Everything is drawn with canvas and sounded with WebAudio: no assets. */
+
+// ---------- seeded random ----------
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function hashStr(s){let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619);}return h>>>0;}
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const dist2=(ax,ay,bx,by)=>{const dx=ax-bx,dy=ay-by;return dx*dx+dy*dy;};
+const fmt=n=>Math.round(n).toLocaleString('en-US');
+
+// ---------- world constants ----------
+const WORLD_W=6400, WORLD_H=4800;
+const SURVEY_SECONDS=720;          // 12-minute survey window
+const ANOMALY_TIME_BONUS=45;       // +45 s per anomaly charted
+const WIN_WORLDS=15, WIN_ANOMALIES=5;
+const ARCHETYPES=[
+  {id:'verdant', name:'Verdant',  base:[86,196,120],  data:90,  sample:140, rich:1.0},
+  {id:'arid',    name:'Arid',     base:[222,164,92],  data:70,  sample:110, rich:0.85},
+  {id:'oceanic', name:'Oceanic',  base:[72,150,232],  data:110, sample:170, rich:1.15},
+  {id:'frozen',  name:'Frozen',   base:[190,224,244], data:80,  sample:130, rich:0.9},
+  {id:'volcanic',name:'Volcanic', base:[232,96,64],   data:130, sample:210, rich:1.3},
+  {id:'gasgiant',name:'Gas Giant',base:[196,150,110], data:100, sample:0,   rich:1.05},
+  {id:'crystal', name:'Crystal',  base:[168,120,240], data:160, sample:260, rich:1.5},
+];
+const NAME_A=['Kel','Vor','As','Tal','Mer','Ond','Sar','Il','Nu','Cas','Bre','Hel','Ost','Var','Yen','Qua','Rho','Sel','Tav','Ulm'];
+const NAME_B=['aris','une','oth','ia','ek','ora','is','ax','um','ere','on','ys','ath','il','or'];
+const UPGRADES=[
+  {id:'engine',  name:'Ion Engine',   desc:'+18% thrust & top speed', costs:[150,320,600]},
+  {id:'tank',    name:'Fuel Tank',    desc:'+45 max fuel',            costs:[120,260,500]},
+  {id:'scanner', name:'Deep Scanner', desc:'+35% sensor & scan speed',costs:[180,380,700]},
+  {id:'cargo',   name:'Cargo Bay',    desc:'+6 sample capacity',      costs:[140,300,560]},
+  {id:'hull',    name:'Hull Plating', desc:'+30 max hull, less wear', costs:[160,340,640]},
+  {id:'probe',   name:'Probe Array',  desc:'+60% sample value',       costs:[200,420,780]},
+];
+
+// ---------- world generation ----------
+function generateWorld(seed){
+  const rng=mulberry32(seed>>>0);
+  const home={x:WORLD_W/2,y:WORLD_H/2,name:'Helios Home Station'};
+  const planets=[]; const used=[];
+  const farEnough=(x,y,d)=>used.every(u=>dist2(x,y,u.x,u.y)>=d*d);
+  // 5 anomalies seeded far from home
+  const anomalyKinds=['Gravitic Lens','Choir Signal','Mirror Reef','Dead Star Shard','The Hollow'];
+  for(let i=0;i<5;i++){
+    let x=0,y=0,tries=0;
+    do{ x=300+rng()*(WORLD_W-600); y=300+rng()*(WORLD_H-600); tries++; }
+    while((dist2(x,y,home.x,home.y)<1900*1900||!farEnough(x,y,700))&&tries<300);
+    used.push({x,y});
+    planets.push(makePlanet(rng,x,y,true,anomalyKinds[i]));
+  }
+  // 21 ordinary worlds -> 26 total
+  for(let i=0;i<21;i++){
+    let x=0,y=0,tries=0;
+    do{ x=240+rng()*(WORLD_W-480); y=240+rng()*(WORLD_H-480); tries++; }
+    while((dist2(x,y,home.x,home.y)<420*420||!farEnough(x,y,430))&&tries<300);
+    used.push({x,y});
+    planets.push(makePlanet(rng,x,y,false,null));
+  }
+  const stations=[{x:home.x,y:home.y,name:home.name,home:true,price:1}];
+  const stNames=['Kestrel Depot','Vantage Relay'];
+  for(let i=0;i<2;i++){
+    let x=0,y=0,tries=0;
+    do{ x=500+rng()*(WORLD_W-1000); y=500+rng()*(WORLD_H-1000); tries++; }
+    while((dist2(x,y,home.x,home.y)<1500*1500||!farEnough(x,y,900))&&tries<300);
+    used.push({x,y});
+    stations.push({x,y,name:stNames[i],home:false,price:0.85+rng()*0.35});
+  }
+  const fields=[];
+  for(let i=0;i<7;i++){
+    const fx=300+rng()*(WORLD_W-600), fy=300+rng()*(WORLD_H-600), fr=180+rng()*260;
+    const rocks=[];
+    const n=14+Math.floor(rng()*16);
+    for(let j=0;j<n;j++){ const a=rng()*Math.PI*2, r=Math.sqrt(rng())*fr;
+      rocks.push({x:fx+Math.cos(a)*r,y:fy+Math.sin(a)*r,vx:(rng()-0.5)*14,vy:(rng()-0.5)*14,r:7+rng()*15,rot:rng()*6.28,vr:(rng()-0.5)*1.2,seed:rng()*1000,hp:2}); }
+    fields.push({x:fx,y:fy,r:fr,rocks});
+  }
+  const stars=[];
+  for(let i=0;i<900;i++) stars.push({x:rng()*WORLD_W,y:rng()*WORLD_H,z:0.25+rng()*0.75,s:rng()*1.8+0.4,tw:rng()*6.28});
+  const nebulae=[];
+  const nebCols=[[52,72,160],[110,52,150],[30,120,130],[150,70,90]];
+  for(let i=0;i<9;i++) nebulae.push({x:rng()*WORLD_W,y:rng()*WORLD_H,r:500+rng()*900,c:nebCols[i%4],a:0.05+rng()*0.07});
+  return {seed,planets,stations,fields,stars,nebulae,home};
+}
+function makePlanet(rng,x,y,anomaly,anomalyName){
+  const arch=ARCHETYPES[Math.floor(rng()*ARCHETYPES.length)];
+  const name=anomaly?anomalyName:(NAME_A[Math.floor(rng()*NAME_A.length)]+NAME_B[Math.floor(rng()*NAME_B.length)]+'-'+(2+Math.floor(rng()*8)));
+  const r=arch.id==='gasgiant'?62+rng()*30:30+rng()*26;
+  const detail=[]; const dn=10+Math.floor(rng()*14);
+  for(let i=0;i<dn;i++) detail.push({a:rng()*6.28,d:Math.sqrt(rng())*0.85,s:0.08+rng()*0.3,sh:rng()});
+  return {x,y,r,arch,name,anomaly:!!anomaly,ring:arch.id==='gasgiant'?rng()<0.6:rng()<0.18,
+    richness:0.7+rng()*0.9,detail,discovered:false,scanned:false,probed:false,scanP:0,spin:rng()*6.28};
+}
+
+// ---------- game state ----------
+function freshState(seed){
+  const world=generateWorld(seed);
+  return {
+    mode:'title', world, time:SURVEY_SECONDS, elapsed:0,
+    ship:{x:world.home.x+90,y:world.home.y+40,vx:0,vy:0,angle:-Math.PI/2,fuel:100,maxFuel:100,hull:100,maxHull:100,credits:120,cargo:0,cargoCap:8,data:0,waypoint:null,autopilot:false,empCd:0,scoopP:0},
+    up:{engine:0,tank:0,scanner:0,cargo:0,hull:0,probe:0},
+    cataloged:0, anomalies:0, log:[], toasts:[], particles:[], drones:[], events:{next:50+rngSafe(seed)*40},
+    cam:{x:world.home.x,y:world.home.y,zoom:0.9,shake:0}, paused:false, muted:false, docked:null,
+    stats:{scanned:0,probed:0,sold:0,rescues:0,emp:0,scoops:0}, endReason:'', score:0, rank:'', keys:{},
+  };
+}
+function rngSafe(seed){ return mulberry32((seed^0x9e3779b9)>>>0)(); }
+function logFind(S,text,kind){ S.log.unshift({t:S.elapsed,text,kind:kind||'find'}); if(S.log.length>40)S.log.pop(); }
+function toast(S,text){ S.toasts.push({text,t:4.5}); if(S.toasts.length>4)S.toasts.shift(); }
+function sensorRange(S){ return 620*(1+0.35*S.up.scanner); }
+function scanRate(S){ return 0.34*(1+0.35*S.up.scanner); }
+function topSpeed(S){ return 265*(1+0.18*S.up.engine); }
+function thrustPower(S){ return 300*(1+0.18*S.up.engine); }
+
+// ---------- actions ----------
+function nearestPlanet(S,maxD){ let best=null,bd=1e18; for(const p of S.world.planets){ const d=dist2(S.ship.x,S.ship.y,p.x,p.y); if(d<bd){bd=d;best=p;} } return bd<=maxD*maxD?best:null; }
+function nearestStation(S,maxD){ let best=null,bd=1e18; for(const s of S.world.stations){ const d=dist2(S.ship.x,S.ship.y,s.x,s.y); if(d<bd){bd=d;best=s;} } return bd<=maxD*maxD?best:null; }
+function dataValue(S,p){ return Math.round(p.arch.data*p.richness*(p.anomaly?2.2:1)); }
+function sampleValue(S,p){ return Math.round(p.arch.sample*p.richness*(1+0.6*S.up.probe)*(p.anomaly?1.8:1)); }
+
+function doScan(S,dt){
+  const p=nearestPlanet(S,240); if(!p||p.scanned) return null;
+  p.scanP+=scanRate(S)*dt;
+  if(p.scanP>=1){ p.scanned=true; p.scanP=1; S.cataloged++; S.stats.scanned++;
+    const dv=dataValue(S,p); S.ship.data+=dv;
+    logFind(S,'Cataloged '+p.name+' ('+p.arch.name+') — data worth '+dv+'cr','scan');
+    toast(S,'Cataloged '+p.name+'  +'+dv+'cr of data');
+    if(p.anomaly){ S.anomalies++; S.time+=ANOMALY_TIME_BONUS;
+      logFind(S,'ANOMALY CHARTED: '+p.name+' — survey window +'+ANOMALY_TIME_BONUS+'s','anomaly');
+      toast(S,'Anomaly charted! +'+ANOMALY_TIME_BONUS+'s'); }
+    sfx('scan');
+  }
+  return p;
+}
+function doProbe(S){
+  const p=nearestPlanet(S,240); if(!p) return 'No world in probe range.';
+  if(!p.scanned) return 'Scan '+p.name+' before probing it.';
+  if(p.arch.sample===0) return 'Gas giants yield fuel, not samples. Hold G to scoop.';
+  if(p.probed) return p.name+' already sampled.';
+  if(S.ship.cargo>=S.ship.cargoCap) return 'Cargo bay full — sell samples at a station.';
+  p.probed=true; S.ship.cargo++; S.stats.probed++;
+  logFind(S,'Sample taken from '+p.name+' (cargo '+S.ship.cargo+'/'+S.ship.cargoCap+')','probe');
+  toast(S,'Sample secured from '+p.name); sfx('probe');
+  return null;
+}
+function doScoop(S,dt){
+  const p=nearestPlanet(S,300); if(!p||p.arch.id!=='gasgiant') return null;
+  const before=S.ship.fuel;
+  S.ship.fuel=clamp(S.ship.fuel+16*dt,0,S.ship.maxFuel);
+  S.ship.hull=clamp(S.ship.hull-1.6*dt*(1-0.25*S.up.hull),0,S.ship.maxHull);
+  S.ship.scoopP+=dt;
+  if(S.ship.scoopP>=3){ S.ship.scoopP=0; S.stats.scoops++; logFind(S,'Scooped fuel from '+p.name,'scoop'); }
+  return S.ship.fuel-before;
+}
+function doEMP(S){
+  if(S.ship.empCd>0) return 'EMP recharging ('+S.ship.empCd.toFixed(0)+'s).';
+  S.ship.empCd=9; S.stats.emp++;
+  let cleared=0;
+  for(const f of S.world.fields){ const keep=[]; for(const r of f.rocks){ if(dist2(S.ship.x,S.ship.y,r.x,r.y)<330*330){cleared++; burst(S,r.x,r.y,'#ffd27a',8);} else keep.push(r);} f.rocks=keep; }
+  const dk=[]; for(const d of S.drones){ if(dist2(S.ship.x,S.ship.y,d.x,d.y)<420*420){cleared++; burst(S,d.x,d.y,'#ff8a7a',14);} else dk.push(d); } S.drones=dk;
+  S.cam.shake=Math.min(14,S.cam.shake+7); sfx('emp');
+  toast(S,'EMP pulse — '+cleared+' hazard'+(cleared===1?'':'s')+' cleared');
+  return null;
+}
+function burst(S,x,y,color,n){ for(let i=0;i<n;i++){ const a=Math.random()*6.28, sp=30+Math.random()*160; S.particles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,life:0.5+Math.random()*0.7,t:0,color,r:1.5+Math.random()*2.5}); } }
+
+// ---------- station economy ----------
+function dock(S){ const st=nearestStation(S,150); if(!st) return 'No station in docking range.'; S.docked=st; S.ship.vx=0; S.ship.vy=0; sfx('dock'); logFind(S,'Docked at '+st.name,'dock'); return null; }
+function sellAll(S){
+  if(!S.docked) return 0;
+  const st=S.docked; let gain=0;
+  if(S.ship.data>0){ gain+=Math.round(S.ship.data*st.price); S.ship.data=0; }
+  // samples are priced per remaining probed world value snapshot: cargo units sell at station rate
+  if(S.ship.cargo>0){ gain+=Math.round(S.ship.cargo*150*st.price*(1+0.6*S.up.probe)); S.ship.cargo=0; }
+  if(gain>0){ S.ship.credits+=gain; S.stats.sold+=gain; logFind(S,'Sold survey goods at '+st.name+' for '+gain+'cr','sell'); toast(S,'Sold for '+gain+'cr'); sfx('sell'); }
+  return gain;
+}
+function refuel(S,amount){ if(!S.docked) return 'Dock first.'; const need=S.ship.maxFuel-S.ship.fuel; const amt=clamp(amount==null?need:amount,0,need); const cost=Math.ceil(amt*1.2*S.docked.price); if(cost<=0) return 'Tank already full.'; if(S.ship.credits<cost) return 'Not enough credits to refuel ('+cost+'cr).'; S.ship.credits-=cost; S.ship.fuel+=amt; sfx('sell'); return null; }
+function repair(S){ if(!S.docked) return 'Dock first.'; const need=S.ship.maxHull-S.ship.hull; if(need<=0.5) return 'Hull already sound.'; const cost=Math.ceil(need*1.5*S.docked.price); if(S.ship.credits<cost) return 'Not enough credits to repair ('+cost+'cr).'; S.ship.credits-=cost; S.ship.hull=S.ship.maxHull; sfx('sell'); return null; }
+function buyUpgrade(S,id){
+  if(!S.docked) return 'Dock first.';
+  const u=UPGRADES.find(x=>x.id===id); if(!u) return 'Unknown upgrade.';
+  const lvl=S.up[id]; if(lvl>=3) return u.name+' is maxed.';
+  const cost=u.costs[lvl]; if(S.ship.credits<cost) return 'Need '+cost+'cr for '+u.name+'.';
+  S.ship.credits-=cost; S.up[id]++;
+  if(id==='tank') S.ship.maxFuel+=45;
+  if(id==='cargo') S.ship.cargoCap+=6;
+  if(id==='hull'){ S.ship.maxHull+=30; S.ship.hull+=30; }
+  logFind(S,'Installed '+u.name+' Mk '+(lvl+1),'upgrade'); toast(S,u.name+' Mk '+(lvl+1)+' installed'); sfx('upgrade');
+  return null;
+}
+function towCost(S){ return 180; }
+function callTow(S){
+  if(S.ship.credits<towCost(S)){ endRun(S,false,'Stranded in the dark with no tow money. The Reach keeps your charts.'); return 'No credits for a tow.'; }
+  S.ship.credits-=towCost(S); S.ship.x=S.world.home.x+90; S.ship.y=S.world.home.y+40; S.ship.vx=0; S.ship.vy=0; S.ship.fuel=Math.max(S.ship.fuel,35);
+  logFind(S,'Emergency tow to Helios (−'+towCost(S)+'cr)','event'); toast(S,'Towed home to Helios'); return null;
+}
+
+// ---------- random events ----------
+function fireEvent(S,rng){
+  const roll=rng();
+  if(roll<0.22){ const gain=90+Math.floor(rng()*120); S.ship.credits+=gain; S.stats.rescues++; logFind(S,'Distress rescue: hauled a stranded skiff home (+'+gain+'cr)','event'); toast(S,'Distress rescue +'+gain+'cr'); }
+  else if(roll<0.42){ const gain=60+Math.floor(rng()*140); S.ship.data+=gain; logFind(S,'Derelict salvage: recovered survey cores (+'+gain+'cr of data)','event'); toast(S,'Derelict salvage recovered'); }
+  else if(roll<0.62){ const n=2+Math.floor(rng()*3); for(let i=0;i<n;i++){ const a=rng()*6.28; S.drones.push({x:S.ship.x+Math.cos(a)*520,y:S.ship.y+Math.sin(a)*520,vx:0,vy:0,hp:2,t:rng()*10}); } logFind(S,'Rogue drones inbound — EMP (Space) clears them','event'); toast(S,'Rogue drones inbound!'); }
+  else if(roll<0.8){ S.ship.hull=clamp(S.ship.hull-8,0,S.ship.maxHull); S.cam.shake=Math.min(16,S.cam.shake+9); logFind(S,'Solar flare scorched the hull (−8)','event'); toast(S,'Solar flare! Hull −8'); }
+  else { const gain=120+Math.floor(rng()*160); S.ship.credits+=gain; logFind(S,'Relay bounty paid for charting a safe lane (+'+gain+'cr)','event'); toast(S,'Relay bounty +'+gain+'cr'); }
+  sfx('event');
+}
+
+// ---------- end conditions ----------
+function computeScore(S){
+  let sc=S.cataloged*120+S.anomalies*400+S.stats.sold+S.ship.credits+Math.round(S.time)*2;
+  if(S.endReason==='win') sc+=1500+Math.round(S.ship.hull)*5;
+  return Math.max(0,Math.round(sc));
+}
+function rankFor(score){ return score>=6500?'S — Master Cartographer':score>=4800?'A — Void Surveyor':score>=3200?'B — Reach Pilot':score>=1800?'C — Chart Runner':'D — Drifter'; }
+function endRun(S,won,reason){
+  if(S.mode==='end') return;
+  S.mode='end'; S.endReason=won?'win':reason; S.won=won;
+  S.score=computeScore(S); S.rank=rankFor(S.score);
+  try{ const prev=Number(localStorage.getItem('voidcartographer-best')||0); if(S.score>prev) localStorage.setItem('voidcartographer-best',String(S.score)); S.best=Math.max(prev,S.score);}catch(e){ S.best=S.score; }
+  logFind(S,won?'Survey complete — returned to Helios with the Reach charted.':'Survey ended: '+reason,'end');
+}
+function checkEnd(S){
+  if(S.mode!=='play') return;
+  if(S.ship.hull<=0){ endRun(S,false,'Hull breached. The ship broke up among the stars.'); return; }
+  if(S.time<=0){ endRun(S,false,'The survey window closed. Helios recalled the fleet.'); return; }
+  if(S.ship.fuel<=0.01&&Math.hypot(S.ship.vx,S.ship.vy)<4){
+    const st=nearestStation(S,150);
+    if(!st){ if(S.ship.credits>=towCost(S)) callTow(S); else endRun(S,false,'Stranded without tow money. The Reach keeps your charts.'); return; }
+  }
+  if(S.cataloged>=WIN_WORLDS&&S.anomalies>=WIN_ANOMALIES){
+    const st=nearestStation(S,170);
+    if(st&&st.home) endRun(S,true,'win');
+  }
+}
+
+// ---------- simulation step ----------
+function step(S,dt,input){
+  if(S.mode!=='play'||S.paused) return;
+  if(S.docked){ // shopping does not burn the survey window; toasts still fade
+    for(const t of S.toasts) t.t-=dt; S.toasts=S.toasts.filter(t=>t.t>0); return;
+  }
+  S.elapsed+=dt; S.time-=dt;
+  if(S.ship.fuel<22&&!S._lowFuelWarned){ S._lowFuelWarned=true; toast(S,'Low fuel — dock or scoop a gas giant'); logFind(S,'Fuel reserves critical','event'); }
+  if(S.ship.fuel>40) S._lowFuelWarned=false;
+  const sh=S.ship, k=S.keys;
+  // thrust
+  let ax=0,ay=0;
+  const L=k['ArrowLeft']||k['KeyA'],R=k['ArrowRight']||k['KeyD'],U=k['ArrowUp']||k['KeyW'],D=k['ArrowDown']||k['KeyS'];
+  if(L)ax-=1; if(R)ax+=1; if(U)ay-=1; if(D)ay+=1;
+  const boost=(k['ShiftLeft']||k['ShiftRight'])&&sh.fuel>0;
+  let thrusting=false;
+  if((ax||ay)&&sh.fuel>0){ const m=Math.hypot(ax,ay); ax/=m; ay/=m; const p=thrustPower(S)*(boost?1.9:1); sh.vx+=ax*p*dt; sh.vy+=ay*p*dt; sh.angle=Math.atan2(ay,ax); thrusting=true; sh.autopilot=false; }
+  else if(sh.autopilot&&sh.waypoint&&sh.fuel>0){
+    const dx=sh.waypoint.x-sh.x, dy=sh.waypoint.y-sh.y, d=Math.hypot(dx,dy);
+    if(d<26){ sh.autopilot=false; sh.waypoint=null; }
+    else { const want=Math.min(topSpeed(S),d*1.4); const dvx=dx/d*want-sh.vx, dvy=dy/d*want-sh.vy; const dm=Math.hypot(dvx,dvy)||1; const p=Math.min(thrustPower(S),dm/Math.max(dt,0.001)); sh.vx+=dvx/dm*p*dt*0.9; sh.vy+=dvy/dm*p*dt*0.9; sh.angle=Math.atan2(dy,dx); thrusting=true; }
+  }
+  if(thrusting){ sh.fuel=clamp(sh.fuel-(boost?4.4:2.1)*dt,0,sh.maxFuel); if(Math.random()<0.5) burst(S,sh.x-Math.cos(sh.angle)*16,sh.y-Math.sin(sh.angle)*16,'#7ad2ff',1); }
+  // drag + speed cap
+  const sp=Math.hypot(sh.vx,sh.vy), cap=topSpeed(S)*(boost?1.55:1);
+  if(sp>cap){ sh.vx*=cap/sp; sh.vy*=cap/sp; }
+  sh.vx*=Math.pow(0.55,dt); sh.vy*=Math.pow(0.55,dt);
+  sh.x=clamp(sh.x+sh.vx*dt,40,WORLD_W-40); sh.y=clamp(sh.y+sh.vy*dt,40,WORLD_H-40);
+  sh.empCd=Math.max(0,sh.empCd-dt);
+  // held actions
+  if(k['KeyE']){ const st=nearestStation(S,150); if(st) dock(S); else doScan(S,dt); }
+  if(k['KeyG']) doScoop(S,dt);
+  // discovery
+  const sr=sensorRange(S);
+  for(const p of S.world.planets){ if(!p.discovered&&dist2(sh.x,sh.y,p.x,p.y)<sr*sr){ p.discovered=true; logFind(S,'Discovered '+p.name+(p.anomaly?' — anomalous signature!':'')+' ('+p.arch.name+')','discover'); toast(S,'Discovered '+p.name); sfx('ping'); } }
+  // asteroids drift + collision
+  for(const f of S.world.fields){ for(const r of f.rocks){ r.x+=r.vx*dt; r.y+=r.vy*dt; r.rot+=r.vr*dt;
+    if(dist2(sh.x,sh.y,r.x,r.y)<(r.r+13)*(r.r+13)){ sh.hull=clamp(sh.hull-6*(1-0.2*S.up.hull),0,sh.maxHull); S.cam.shake=Math.min(16,S.cam.shake+8); r.hp--; burst(S,r.x,r.y,'#ffb27a',6); sh.vx*=-0.35; sh.vy*=-0.35; sfx('hit'); } }
+    f.rocks=f.rocks.filter(r=>r.hp>0); }
+  // drones chase
+  for(const d of S.drones){ const dx=sh.x-d.x, dy=sh.y-d.y, dd=Math.hypot(dx,dy)||1; d.vx+=dx/dd*130*dt; d.vy+=dy/dd*130*dt; const ds=Math.hypot(d.vx,d.vy); if(ds>170){d.vx*=170/ds;d.vy*=170/ds;} d.x+=d.vx*dt; d.y+=d.vy*dt; d.t+=dt;
+    if(dd<26){ sh.hull=clamp(sh.hull-7,0,sh.maxHull); d.hp=0; burst(S,d.x,d.y,'#ff8a7a',12); S.cam.shake=Math.min(16,S.cam.shake+8); sfx('hit'); } }
+  S.drones=S.drones.filter(d=>d.hp>0);
+  // particles + toasts
+  for(const pt of S.particles){ pt.t+=dt; pt.x+=pt.vx*dt; pt.y+=pt.vy*dt; }
+  S.particles=S.particles.filter(pt=>pt.t<pt.life);
+  for(const t of S.toasts) t.t-=dt; S.toasts=S.toasts.filter(t=>t.t>0);
+  // events
+  S.events.next-=dt; if(S.events.next<=0){ fireEvent(S,mulberry32((S.world.seed^Math.floor(S.elapsed*7919))>>>0)); S.events.next=55+Math.random()*50; }
+  // camera
+  S.cam.x+=(sh.x-S.cam.x)*Math.min(1,dt*4); S.cam.y+=(sh.y-S.cam.y)*Math.min(1,dt*4); S.cam.shake*=Math.pow(0.02,dt);
+  checkEnd(S);
+}
+
+// ---------- audio (WebAudio, synthesized) ----------
+let AC=null, engineOsc=null, engineGain=null;
+function ensureAudio(){ if(AC) { if(AC.state==='suspended') AC.resume(); return; }
+  try{ AC=new (window.AudioContext||window.webkitAudioContext)(); engineOsc=AC.createOscillator(); engineGain=AC.createGain(); engineOsc.type='sawtooth'; engineOsc.frequency.value=52; engineGain.gain.value=0; const f=AC.createBiquadFilter(); f.type='lowpass'; f.frequency.value=220; engineOsc.connect(f); f.connect(engineGain); engineGain.connect(AC.destination); engineOsc.start(); }catch(e){ AC=null; } }
+function tone(freq,dur,type,vol,slide){ if(!AC||SRef.muted) return; const o=AC.createOscillator(), g=AC.createGain(); o.type=type||'sine'; o.frequency.setValueAtTime(freq,AC.currentTime); if(slide) o.frequency.exponentialRampToValueAtTime(slide,AC.currentTime+dur); g.gain.setValueAtTime(vol||0.12,AC.currentTime); g.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+dur); o.connect(g); g.connect(AC.destination); o.start(); o.stop(AC.currentTime+dur); }
+function sfx(kind){ if(!AC||SRef.muted) return;
+  if(kind==='ping') tone(880,0.18,'sine',0.08,1320);
+  else if(kind==='scan'){ tone(660,0.3,'sine',0.1,990); setTimeout(()=>tone(1320,0.25,'sine',0.07),90); }
+  else if(kind==='probe') tone(440,0.2,'triangle',0.1,660);
+  else if(kind==='dock'){ tone(523,0.25,'sine',0.1); setTimeout(()=>tone(784,0.3,'sine',0.09),120); }
+  else if(kind==='sell') tone(1046,0.15,'square',0.05,1568);
+  else if(kind==='upgrade'){ tone(587,0.2,'triangle',0.1); setTimeout(()=>tone(880,0.3,'triangle',0.1),110); }
+  else if(kind==='emp') tone(1200,0.5,'sawtooth',0.1,60);
+  else if(kind==='hit') tone(140,0.2,'square',0.12,70);
+  else if(kind==='event') tone(740,0.35,'sine',0.09,1108);
+}
+let SRef=null;
+
+// ---------- rendering ----------
+const cv=document.getElementById('game'), ctx=cv.getContext('2d');
+function resize(){ const dpr=Math.min(2,window.devicePixelRatio||1); cv.width=Math.floor(innerWidth*dpr); cv.height=Math.floor(innerHeight*dpr); }
+addEventListener('resize',resize); resize();
+function w2s(S,x,y){ const z=S.cam.zoom, shx=(Math.random()-0.5)*S.cam.shake, shy=(Math.random()-0.5)*S.cam.shake; return [ (x-S.cam.x)*z+cv.width/2+shx, (y-S.cam.y)*z+cv.height/2+shy ]; }
+function drawPlanet(S,p,t){
+  const [sx,sy]=w2s(S,p.x,p.y); const r=p.r*S.cam.zoom; if(sx<-r*3||sy<-r*3||sx>cv.width+r*3||sy>cv.height+r*3) return;
+  const c=p.arch.base;
+  if(p.ring){ ctx.save(); ctx.translate(sx,sy); ctx.rotate(-0.35); ctx.strokeStyle='rgba(220,205,170,0.55)'; ctx.lineWidth=Math.max(2,r*0.16); ctx.beginPath(); ctx.ellipse(0,0,r*1.7,r*0.42,0,0,6.29); ctx.stroke(); ctx.restore(); }
+  const g=ctx.createRadialGradient(sx-r*0.4,sy-r*0.4,r*0.1,sx,sy,r);
+  g.addColorStop(0,'rgb('+Math.min(255,c[0]+70)+','+Math.min(255,c[1]+70)+','+Math.min(255,c[2]+70)+')');
+  g.addColorStop(0.55,'rgb('+c[0]+','+c[1]+','+c[2]+')');
+  g.addColorStop(1,'rgb('+Math.round(c[0]*0.25)+','+Math.round(c[1]*0.25)+','+Math.round(c[2]*0.3)+')');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(sx,sy,r,0,6.29); ctx.fill();
+  ctx.save(); ctx.beginPath(); ctx.arc(sx,sy,r,0,6.29); ctx.clip();
+  for(const d of p.detail){ const dx=sx+Math.cos(d.a+p.spin+t*0.01)*d.d*r, dy=sy+Math.sin(d.a+p.spin+t*0.01)*d.d*r*0.9; ctx.fillStyle=d.sh>0.5?'rgba(255,255,255,0.13)':'rgba(0,0,0,0.16)'; ctx.beginPath(); ctx.arc(dx,dy,d.s*r,0,6.29); ctx.fill(); }
+  const tg=ctx.createLinearGradient(sx-r,sy,sx+r,sy); tg.addColorStop(0.55,'rgba(0,0,0,0)'); tg.addColorStop(1,'rgba(2,4,12,0.55)'); ctx.fillStyle=tg; ctx.fillRect(sx-r,sy-r,r*2,r*2);
+  ctx.restore();
+  if(p.anomaly){ ctx.strokeStyle='rgba(255,110,200,'+(0.5+0.3*Math.sin(t*3))+')'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(sx,sy,r*1.35+Math.sin(t*3)*3,0,6.29); ctx.stroke(); }
+  if(p.discovered){ ctx.fillStyle='rgba(230,240,255,0.92)'; ctx.font='600 '+Math.max(11,r*0.34)+'px system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillText(p.name+(p.scanned?' ✓':''),sx,sy-r-10);
+    if(p.scanP>0&&!p.scanned){ ctx.strokeStyle='#7ad2ff'; ctx.lineWidth=3; ctx.beginPath(); ctx.arc(sx,sy,r+7,-1.57,-1.57+p.scanP*6.29); ctx.stroke(); } }
+}
+function drawStation(S,st,t){
+  const [sx,sy]=w2s(S,st.x,st.y); const z=S.cam.zoom; if(sx<-160||sy<-160||sx>cv.width+160||sy>cv.height+160) return;
+  ctx.save(); ctx.translate(sx,sy); ctx.rotate(t*0.15);
+  ctx.strokeStyle=st.home?'#ffd27a':'#9fd8ff'; ctx.lineWidth=3; ctx.beginPath(); ctx.arc(0,0,26*z,0,6.29); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0,0,11*z,0,6.29); ctx.stroke();
+  for(let i=0;i<4;i++){ const a=i*1.57; ctx.beginPath(); ctx.moveTo(Math.cos(a)*11*z,Math.sin(a)*11*z); ctx.lineTo(Math.cos(a)*26*z,Math.sin(a)*26*z); ctx.stroke(); }
+  ctx.restore();
+  ctx.fillStyle='rgba(230,240,255,0.95)'; ctx.font='600 13px system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillText(st.name,sx,sy-38*z);
+}
+function drawShip(S,t){
+  const sh=S.ship; const [sx,sy]=w2s(S,sh.x,sh.y); const z=S.cam.zoom;
+  ctx.save(); ctx.translate(sx,sy); ctx.rotate(sh.angle);
+  const thrusting=(S.keys['KeyW']||S.keys['ArrowUp']||S.keys['KeyA']||S.keys['KeyS']||S.keys['KeyD']||sh.autopilot)&&sh.fuel>0;
+  if(thrusting){ const fl=(10+Math.random()*10)*z; const fg=ctx.createLinearGradient(-14*z,0,-14*z-fl,0); fg.addColorStop(0,'rgba(160,230,255,0.95)'); fg.addColorStop(1,'rgba(60,120,255,0)'); ctx.fillStyle=fg; ctx.beginPath(); ctx.moveTo(-13*z,-4*z); ctx.lineTo(-13*z-fl,0); ctx.lineTo(-13*z,4*z); ctx.closePath(); ctx.fill(); }
+  ctx.fillStyle='#dfe9f5'; ctx.beginPath(); ctx.moveTo(18*z,0); ctx.lineTo(-6*z,-6*z); ctx.lineTo(-13*z,-13*z); ctx.lineTo(-9*z,0); ctx.lineTo(-13*z,13*z); ctx.lineTo(-6*z,6*z); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#3f7fbf'; ctx.beginPath(); ctx.arc(5*z,0,4.4*z,0,6.29); ctx.fill();
+  ctx.fillStyle='#ffd27a'; ctx.fillRect(-4*z,-1.6*z,6*z,3.2*z);
+  ctx.restore();
+  if(sh.waypoint){ const [wx,wy]=w2s(S,sh.waypoint.x,sh.waypoint.y); ctx.strokeStyle='#7ad2ff'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(wx,wy,10+3*Math.sin(t*4),0,6.29); ctx.stroke(); ctx.setLineDash([6,6]); ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(wx,wy); ctx.stroke(); ctx.setLineDash([]); }
+}
+function panel(x,y,w,h){ ctx.fillStyle='rgba(8,14,28,0.78)'; ctx.strokeStyle='rgba(122,180,255,0.35)'; ctx.lineWidth=1; ctx.beginPath(); ctx.roundRect(x,y,w,h,10); ctx.fill(); ctx.stroke(); }
+function bar(x,y,w,h,frac,color,label){ ctx.fillStyle='rgba(255,255,255,0.12)'; ctx.fillRect(x,y,w,h); ctx.fillStyle=color; ctx.fillRect(x,y,w*clamp(frac,0,1),h); ctx.fillStyle='#e8f1ff'; ctx.font='600 12px system-ui,sans-serif'; ctx.textAlign='left'; ctx.fillText(label,x,y-4); }
+function drawHUD(S){
+  const sh=S.ship, W=cv.width;
+  panel(14,14,300,168);
+  ctx.fillStyle='#e8f1ff'; ctx.font='700 15px system-ui,sans-serif'; ctx.textAlign='left'; ctx.fillText('VOIDCARTOGRAPHER',28,38);
+  const mm=Math.floor(Math.max(0,S.time)/60), ss=Math.floor(Math.max(0,S.time)%60);
+  ctx.font='600 13px system-ui,sans-serif'; ctx.fillStyle=S.time<60?'#ff9a8a':'#bfe0ff';
+  ctx.fillText('Survey window  '+mm+':'+String(ss).padStart(2,'0'),28,60);
+  bar(28,78,190,10,sh.fuel/sh.maxFuel,'#ffb84d','Fuel '+Math.round(sh.fuel)+'/'+sh.maxFuel);
+  bar(28,112,190,10,sh.hull/sh.maxHull,'#6fe3a5','Hull '+Math.round(sh.hull)+'/'+sh.maxHull);
+  ctx.fillStyle='#ffe9a8'; ctx.font='700 14px system-ui,sans-serif';
+  ctx.fillText('Credits '+fmt(sh.credits)+'cr',28,146);
+  ctx.fillStyle='#bfe0ff'; ctx.font='600 12.5px system-ui,sans-serif';
+  ctx.fillText('Data '+fmt(sh.data)+'cr · Cargo '+sh.cargo+'/'+sh.cargoCap,28,166);
+  // objectives
+  panel(W-314,14,300,96);
+  ctx.fillStyle='#e8f1ff'; ctx.font='700 13px system-ui,sans-serif'; ctx.fillText('SURVEY OBJECTIVES',W-300,38);
+  ctx.font='600 13px system-ui,sans-serif';
+  ctx.fillStyle=S.cataloged>=WIN_WORLDS?'#6fe3a5':'#bfe0ff'; ctx.fillText('Worlds cataloged  '+S.cataloged+' / '+WIN_WORLDS,W-300,62);
+  ctx.fillStyle=S.anomalies>=WIN_ANOMALIES?'#6fe3a5':'#ffb7e3'; ctx.fillText('Anomalies charted  '+S.anomalies+' / '+WIN_ANOMALIES,W-300,84);
+  ctx.fillStyle='#bfe0ff'; ctx.fillText('Then dock at Helios Home Station',W-300,104);
+  // discovery log
+  const lw=330, lh=190, lx=W-lw-14, ly=cv.height-lh-14;
+  panel(lx,ly,lw,lh);
+  ctx.fillStyle='#e8f1ff'; ctx.font='700 13px system-ui,sans-serif'; ctx.fillText('DISCOVERY LOG',lx+14,ly+24);
+  ctx.font='12px system-ui,sans-serif';
+  S.log.slice(0,8).forEach((e,i)=>{ ctx.fillStyle=e.kind==='anomaly'?'#ffb7e3':e.kind==='event'?'#ffe9a8':'#cfe4ff'; const txt=e.text.length>46?e.text.slice(0,45)+'…':e.text; ctx.fillText('• '+txt,lx+14,ly+46+i*18); });
+  // minimap
+  const mw=210,mh=158,mx=14,my=cv.height-mh-14;
+  panel(mx,my,mw,mh);
+  ctx.fillStyle='#e8f1ff'; ctx.font='700 12px system-ui,sans-serif'; ctx.fillText('KESTREL REACH',mx+12,my+20);
+  const sx0=mx+10, sy0=my+28, sw=mw-20, shh=mh-38;
+  ctx.strokeStyle='rgba(122,180,255,0.25)'; ctx.strokeRect(sx0,sy0,sw,shh);
+  const px=x=>sx0+x/WORLD_W*sw, py=y=>sy0+y/WORLD_H*shh;
+  for(const p of S.world.planets){ if(!p.discovered) continue; ctx.fillStyle=p.anomaly?'#ff6ec8':p.scanned?'#6fe3a5':'#9fd8ff'; ctx.beginPath(); ctx.arc(px(p.x),py(p.y),p.anomaly?3.4:2.4,0,6.29); ctx.fill(); }
+  for(const st of S.world.stations){ ctx.fillStyle=st.home?'#ffd27a':'#ffffff'; ctx.fillRect(px(st.x)-3,py(st.y)-3,6,6); }
+  ctx.fillStyle='#ffffff'; ctx.beginPath(); ctx.arc(px(sh.x),py(sh.y),3.6,0,6.29); ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.5)'; ctx.beginPath(); ctx.arc(px(sh.x),py(sh.y),sensorRange(S)/WORLD_W*sw,0,6.29); ctx.stroke();
+  // toasts + context hint
+  ctx.textAlign='center'; ctx.font='700 16px system-ui,sans-serif';
+  S.toasts.forEach((t,i)=>{ ctx.fillStyle='rgba(232,241,255,'+clamp(t.t,0,1)+')'; ctx.fillText(t.text,W/2,120+i*24); });
+  let hint='';
+  const np=nearestPlanet(S,240), ns=nearestStation(S,150);
+  if(S.docked) hint='Docked — shop below · Esc undock';
+  else if(ns) hint='Press E to dock at '+ns.name;
+  else if(np&&!np.scanned) hint='Hold E to scan '+np.name;
+  else if(np&&np.arch.id==='gasgiant') hint='Hold G to scoop fuel · F probe';
+  else if(np) hint='F probe '+np.name+' for a sample';
+  if(hint){ ctx.fillStyle='rgba(8,14,28,0.8)'; const tw=ctx.measureText(hint).width+28; ctx.beginPath(); ctx.roundRect(W/2-tw/2,cv.height-58,tw,30,8); ctx.fill(); ctx.fillStyle='#bfe0ff'; ctx.font='600 13.5px system-ui,sans-serif'; ctx.fillText(hint,W/2,cv.height-38); }
+  ctx.textAlign='left';
+}
+function drawShop(S){
+  if(!S.docked) return;
+  const W=cv.width,H=cv.height, w=560,h=430, x=W/2-w/2, y=H/2-h/2;
+  panel(x,y,w,h);
+  ctx.fillStyle='#e8f1ff'; ctx.font='700 19px system-ui,sans-serif'; ctx.textAlign='left';
+  ctx.fillText(S.docked.name,x+24,y+36);
+  ctx.font='600 13px system-ui,sans-serif'; ctx.fillStyle='#ffe9a8';
+  ctx.fillText('Credits '+fmt(S.ship.credits)+'cr · Data '+fmt(S.ship.data)+'cr · Cargo '+S.ship.cargo+'/'+S.ship.cargoCap,x+24,y+60);
+  const rows=[
+    ['1','Sell all data & samples','market price ×'+S.docked.price.toFixed(2)],
+    ['2','Refuel to full','~'+Math.ceil((S.ship.maxFuel-S.ship.fuel)*1.2*S.docked.price)+'cr'],
+    ['3','Repair hull','~'+Math.ceil((S.ship.maxHull-S.ship.hull)*1.5*S.docked.price)+'cr'],
+  ];
+  ctx.font='600 14px system-ui,sans-serif';
+  rows.forEach((r,i)=>{ ctx.fillStyle='#bfe0ff'; ctx.fillText('['+r[0]+'] '+r[1],x+24,y+94+i*24); ctx.fillStyle='#8fb6dd'; ctx.fillText(r[2],x+360,y+94+i*24); });
+  ctx.fillStyle='#e8f1ff'; ctx.font='700 14px system-ui,sans-serif'; ctx.fillText('UPGRADES',x+24,y+178);
+  UPGRADES.forEach((u,i)=>{ const lvl=S.up[u.id]; const yy=y+204+i*30;
+    ctx.font='600 13.5px system-ui,sans-serif'; ctx.fillStyle='#bfe0ff';
+    ctx.fillText('['+(4+i)+'] '+u.name+' Mk '+lvl+'/3 — '+u.desc,x+24,yy);
+    ctx.fillStyle=lvl>=3?'#6fe3a5':(S.ship.credits>=u.costs[lvl]?'#ffe9a8':'#ff9a8a');
+    ctx.fillText(lvl>=3?'MAX':u.costs[lvl]+'cr',x+480,yy); });
+  ctx.fillStyle='#8fb6dd'; ctx.font='12.5px system-ui,sans-serif';
+  ctx.fillText('Esc undock · First visit? Fuel security, scanner range or cargo — pick one.',x+24,y+h-20);
+}
+function draw(S,t){
+  ctx.fillStyle='#04060e'; ctx.fillRect(0,0,cv.width,cv.height);
+  const z=S.cam.zoom;
+  for(const nb of S.world.nebulae){ const [sx,sy]=w2s(S,nb.x,nb.y); const r=nb.r*z; if(sx<-r||sy<-r||sx>cv.width+r||sy>cv.height+r) continue; const g=ctx.createRadialGradient(sx,sy,0,sx,sy,r); g.addColorStop(0,'rgba('+nb.c[0]+','+nb.c[1]+','+nb.c[2]+','+nb.a+')'); g.addColorStop(1,'rgba(0,0,0,0)'); ctx.fillStyle=g; ctx.fillRect(sx-r,sy-r,r*2,r*2); }
+  for(const st of S.world.stars){ const px=(st.x-S.cam.x*st.z*0.4)%WORLD_W, py=(st.y-S.cam.y*st.z*0.4)%WORLD_H; const sx=px*z*0.55+ (S.cam.x*0)%1, sy=py*z*0.55; const X=((st.x-S.cam.x*st.z)% (cv.width+40)+cv.width+40)%(cv.width+40)-20, Y=((st.y-S.cam.y*st.z)%(cv.height+40)+cv.height+40)%(cv.height+40)-20; ctx.fillStyle='rgba(220,235,255,'+(0.35+0.4*Math.abs(Math.sin(t*0.8+st.tw)))+')'; ctx.fillRect(X,Y,st.s,st.s); }
+  ctx.strokeStyle='rgba(122,180,255,0.2)'; ctx.lineWidth=2; const [bx0,by0]=w2s(S,0,0),[bx1,by1]=w2s(S,WORLD_W,WORLD_H); ctx.strokeRect(bx0,by0,bx1-bx0,by1-by0);
+  for(const p of S.world.planets) drawPlanet(S,p,t);
+  for(const st of S.world.stations) drawStation(S,st,t);
+  for(const f of S.world.fields){ for(const r of f.rocks){ const [sx,sy]=w2s(S,r.x,r.y); if(sx<-60||sy<-60||sx>cv.width+60||sy>cv.height+60) continue; ctx.save(); ctx.translate(sx,sy); ctx.rotate(r.rot); ctx.fillStyle='#8a7a66'; ctx.beginPath(); const n=7; for(let i=0;i<n;i++){ const a=i/n*6.29, rr=r.r*z*(0.7+0.3*Math.sin(r.seed+i*2.3)); const vx=Math.cos(a)*rr, vy=Math.sin(a)*rr; i===0?ctx.moveTo(vx,vy):ctx.lineTo(vx,vy);} ctx.closePath(); ctx.fill(); ctx.restore(); } }
+  for(const d of S.drones){ const [sx,sy]=w2s(S,d.x,d.y); ctx.save(); ctx.translate(sx,sy); ctx.rotate(Math.atan2(d.vy,d.vx)); ctx.fillStyle='#ff6a5a'; ctx.beginPath(); ctx.moveTo(11*z,0); ctx.lineTo(-8*z,-7*z); ctx.lineTo(-8*z,7*z); ctx.closePath(); ctx.fill(); ctx.restore(); }
+  for(const pt of S.particles){ const [sx,sy]=w2s(S,pt.x,pt.y); ctx.fillStyle=pt.color; ctx.globalAlpha=1-pt.t/pt.life; ctx.beginPath(); ctx.arc(sx,sy,pt.r,0,6.29); ctx.fill(); ctx.globalAlpha=1; }
+  drawShip(S,t);
+  // vignette
+  const vg=ctx.createRadialGradient(cv.width/2,cv.height/2,Math.min(cv.width,cv.height)*0.42,cv.width/2,cv.height/2,Math.max(cv.width,cv.height)*0.75); vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(1,'rgba(0,0,0,0.42)'); ctx.fillStyle=vg; ctx.fillRect(0,0,cv.width,cv.height);
+  drawHUD(S); drawShop(S);
+  if(S.paused&&S.mode==='play'){ ctx.fillStyle='rgba(2,4,10,0.55)'; ctx.fillRect(0,0,cv.width,cv.height); ctx.fillStyle='#e8f1ff'; ctx.font='700 34px system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillText('PAUSED',cv.width/2,cv.height/2); ctx.font='600 15px system-ui,sans-serif'; ctx.fillText('P or Esc to resume · M mute · WASD fly · E scan/dock · F probe · G scoop · Space EMP · click waypoint',cv.width/2,cv.height/2+34); ctx.textAlign='left'; }
+}
+function drawTitle(S,t){
+  draw(S,t);
+  ctx.fillStyle='rgba(2,4,10,0.62)'; ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.textAlign='center';
+  ctx.fillStyle='#e8f1ff'; ctx.font='800 54px system-ui,sans-serif'; ctx.fillText('VOIDCARTOGRAPHER',cv.width/2,cv.height/2-90);
+  ctx.font='600 19px system-ui,sans-serif'; ctx.fillStyle='#9fd8ff'; ctx.fillText('Deep Space Survey — Kestrel Reach, 2187',cv.width/2,cv.height/2-54);
+  ctx.font='15px system-ui,sans-serif'; ctx.fillStyle='#cfe4ff';
+  ctx.fillText('Catalog 15 worlds · chart 5 anomalies (+45s each) · dock home at Helios',cv.width/2,cv.height/2-8);
+  ctx.fillText('WASD / arrows fly · Shift boost · click or T waypoint · wheel zoom',cv.width/2,cv.height/2+22);
+  ctx.fillText('E scan / dock · F probe · G scoop gas giants · Space EMP · P pause · M mute',cv.width/2,cv.height/2+48);
+  ctx.font='700 20px system-ui,sans-serif'; ctx.fillStyle='#ffe9a8';
+  ctx.fillText('Press ENTER or click to launch the survey',cv.width/2,cv.height/2+96);
+  let best=0; try{ best=Number(localStorage.getItem('voidcartographer-best')||0); }catch(e){}
+  if(best>0){ ctx.font='600 14px system-ui,sans-serif'; ctx.fillStyle='#8fb6dd'; ctx.fillText('Best survey score: '+fmt(best),cv.width/2,cv.height/2+126); }
+  ctx.textAlign='left';
+}
+function drawEnd(S,t){
+  draw(S,t);
+  ctx.fillStyle='rgba(2,4,10,0.68)'; ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.textAlign='center';
+  ctx.fillStyle=S.won?'#6fe3a5':'#ff9a8a'; ctx.font='800 44px system-ui,sans-serif';
+  ctx.fillText(S.won?'SURVEY COMPLETE':'SURVEY ENDED',cv.width/2,cv.height/2-110);
+  ctx.fillStyle='#e8f1ff'; ctx.font='600 17px system-ui,sans-serif';
+  ctx.fillText(S.won?'The Kestrel Reach is charted. Helios logs your name among the cartographers.':S.endReason,cv.width/2,cv.height/2-72);
+  ctx.font='700 26px system-ui,sans-serif'; ctx.fillStyle='#ffe9a8';
+  ctx.fillText('Score '+fmt(S.score)+'   ·   Rank '+S.rank,cv.width/2,cv.height/2-26);
+  ctx.font='600 15px system-ui,sans-serif'; ctx.fillStyle='#cfe4ff';
+  ctx.fillText('Worlds '+S.cataloged+' · Anomalies '+S.anomalies+' · Goods sold '+fmt(S.stats.sold)+'cr · Rescues '+S.stats.rescues+' · Best '+fmt(S.best||S.score),cv.width/2,cv.height/2+8);
+  ctx.fillText('Press ENTER to fly a new survey (new seed)',cv.width/2,cv.height/2+52);
+  ctx.textAlign='left';
+}
+
+// ---------- input & boot ----------
+const params=new URLSearchParams(location.search);
+const seedParam=params.get('seed');
+let S=freshState(seedParam?hashStr(seedParam):(Math.random()*1e9)|0);
+SRef=S;
+function startRun(seed){ S=freshState(seed==null?((Math.random()*1e9)|0):seed); SRef=S; S.mode='play'; logFind(S,'Survey launched from Helios Home Station','dock'); }
+addEventListener('keydown',e=>{
+  ensureAudio();
+  S.keys[e.code]=true;
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+  if(e.code==='Enter'){ if(S.mode==='title') startRun(seedParam?hashStr(seedParam):null); else if(S.mode==='end') startRun(null); }
+  if(e.code==='KeyM'){ S.muted=!S.muted; toast(S,S.muted?'Sound muted':'Sound on'); }
+  if(e.code==='KeyP'||e.code==='Escape'){ if(S.docked&&e.code==='Escape'){ S.docked=null; } else if(S.mode==='play') S.paused=!S.paused; }
+  if(S.mode==='play'&&!S.paused){
+    if(e.code==='Space'){ const m=doEMP(S); if(m) toast(S,m); }
+    if(e.code==='KeyF'){ const m=doProbe(S); if(m) toast(S,m); }
+    if(e.code==='KeyT'){ const p=nearestPlanet(S,1e9); if(p&&!p.scanned){ S.ship.waypoint={x:p.x,y:p.y}; S.ship.autopilot=true; toast(S,'Autopilot → '+p.name); } }
+    if(S.docked){
+      if(e.code==='Digit1') sellAll(S);
+      if(e.code==='Digit2'){ const m=refuel(S); if(m) toast(S,m); }
+      if(e.code==='Digit3'){ const m=repair(S); if(m) toast(S,m); }
+      const ui=['Digit4','Digit5','Digit6','Digit7','Digit8','Digit9'].indexOf(e.code);
+      if(ui>=0){ const m=buyUpgrade(S,UPGRADES[ui].id); if(m) toast(S,m); }
+    }
+  }
+});
+addEventListener('keyup',e=>{ S.keys[e.code]=false; });
+cv.addEventListener('pointerdown',e=>{
+  ensureAudio();
+  if(S.mode==='title'){ startRun(seedParam?hashStr(seedParam):null); return; }
+  if(S.mode==='end'){ startRun(null); return; }
+  if(S.mode==='play'&&!S.docked){ const z=S.cam.zoom; const wx=(e.clientX*(cv.width/innerWidth)-cv.width/2)/z+S.cam.x, wy=(e.clientY*(cv.height/innerHeight)-cv.height/2)/z+S.cam.y; S.ship.waypoint={x:clamp(wx,40,WORLD_W-40),y:clamp(wy,40,WORLD_H-40)}; S.ship.autopilot=true; }
+});
+addEventListener('wheel',e=>{ if(S.mode==='play') S.cam.zoom=clamp(S.cam.zoom*(e.deltaY<0?1.12:0.89),0.35,2.2); },{passive:true});
+
+// deterministic screenshot staging: ?shot=explore|scan|scoop|anomaly&seed=<n>
+function stageShot(name){
+  startRun(seedParam?hashStr(seedParam):1234567);
+  S.mode='play';
+  const planets=S.world.planets;
+  const nearHome=[...planets].sort((a,b)=>dist2(a.x,a.y,S.world.home.x,S.world.home.y)-dist2(b.x,b.y,S.world.home.x,S.world.home.y));
+  const place=(p,dx,dy)=>{ S.ship.x=p.x+dx; S.ship.y=p.y+dy; S.cam.x=S.ship.x; S.cam.y=S.ship.y; };
+  const discover=(p,scan)=>{ p.discovered=true; if(scan){ p.scanned=true; p.scanP=1; S.cataloged++; S.ship.data+=dataValue(S,p); logFind(S,'Cataloged '+p.name+' ('+p.arch.name+') — data worth '+dataValue(S,p)+'cr','scan'); } };
+  if(name==='explore'){
+    const p=nearHome[0]; place(p,-260,140); discover(p,true); discover(nearHome[1],false);
+    S.ship.fuel=82; S.ship.hull=94; S.ship.credits=340; S.ship.waypoint={x:nearHome[1].x,y:nearHome[1].y}; S.ship.autopilot=true;
+    logFind(S,'Discovered '+nearHome[1].name+' ('+nearHome[1].arch.name+')','discover');
+  } else if(name==='scan'){
+    const p=nearHome[1]||nearHome[0]; place(p,-150,60); p.discovered=true; p.scanP=0.62; S.ship.fuel=64; S.ship.credits=210;
+    logFind(S,'Discovered '+p.name+' ('+p.arch.name+')','discover'); discover(nearHome[0],true);
+  } else if(name==='scoop'){
+    const g=planets.find(p=>p.arch.id==='gasgiant')||nearHome[0]; place(g,-g.r-120,40); g.discovered=true; discover(g,true);
+    S.ship.fuel=38; S.ship.hull=88; S.ship.credits=180; S.ship.cargo=3; S.stats.scoops=1;
+    logFind(S,'Scooped fuel from '+g.name,'scoop');
+  } else if(name==='anomaly'){
+    const a=planets.find(p=>p.anomaly); place(a,-220,120); a.discovered=true; discover(a,true); S.anomalies=1; S.time+=ANOMALY_TIME_BONUS;
+    const st=S.world.stations[1]; st.x=a.x+520; st.y=a.y-300;
+    S.ship.fuel=71; S.ship.credits=520; S.ship.cargo=4;
+    logFind(S,'ANOMALY CHARTED: '+a.name+' — survey window +'+ANOMALY_TIME_BONUS+'s','anomaly');
+    toast(S,'Anomaly charted! +'+ANOMALY_TIME_BONUS+'s');
+  }
+  S.cam.zoom=0.95;
+}
+const shot=params.get('shot');
+if(shot) stageShot(shot);
+
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now; const t=now/1000;
+  if(!shot) step(S,dt);
+  if(engineGain){ const sp=Math.hypot(S.ship.vx,S.ship.vy); engineGain.gain.value=S.muted?0:clamp(sp/4000,0,0.05); if(engineOsc) engineOsc.frequency.value=48+sp*0.12; }
+  if(S.mode==='title') drawTitle(S,t); else if(S.mode==='end') drawEnd(S,t); else draw(S,t);
+  const statusEl=document.getElementById('status');
+  if(statusEl&&S.mode==='play') statusEl.textContent='Fuel '+Math.round(S.ship.fuel)+', hull '+Math.round(S.ship.hull)+', cataloged '+S.cataloged+' worlds, anomalies '+S.anomalies+'.';
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// test hooks (used by the local validation harness; harmless in play)
+window.__VC={get S(){return S;}, freshState, startRun, step, doScan, doProbe, doScoop, doEMP, dock, sellAll, refuel, repair, buyUpgrade, callTow, fireEvent, checkEnd, endRun, stageShot, generateWorld, mulberry32, UPGRADES, WIN_WORLDS, WIN_ANOMALIES, ANOMALY_TIME_BONUS, SURVEY_SECONDS};
+</script>
+</body>
+</html>
